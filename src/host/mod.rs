@@ -1,6 +1,7 @@
 //! The machine being controlled: shares its screen, accepts input.
 
 mod capture;
+mod desktop;
 mod encode;
 mod input;
 
@@ -640,7 +641,7 @@ fn random_password() -> String {
 
 /// The address other PCs on the LAN most likely use to reach us. Connecting
 /// a UDP socket sends nothing; it only asks the OS which interface it would use.
-fn lan_ip() -> Option<IpAddr> {
+pub fn lan_ip() -> Option<IpAddr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?;
     s.local_addr()

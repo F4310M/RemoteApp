@@ -217,6 +217,8 @@ mod dxgi {
     //! DXGI Desktop Duplication: the GPU hands us the desktop image of the
     //! primary monitor whenever it changes.
 
+    use std::time::{Duration, Instant};
+
     use super::{Capturer, Frame};
     use anyhow::{Context, Result};
     use windows::Win32::Foundation::HMODULE;
@@ -228,9 +230,11 @@ mod dxgi {
     pub struct DxgiCapturer {
         device: ID3D11Device,
         ctx: ID3D11DeviceContext,
-        dup: IDXGIOutputDuplication,
+        /// `None` while the desktop cannot be duplicated (being switched).
+        dup: Option<IDXGIOutputDuplication>,
         staging: Option<(ID3D11Texture2D, u32, u32)>,
         have_frame: bool,
+        last_desktop_check: Instant,
     }
 
     // COM objects are used only from the capture thread.
@@ -248,56 +252,99 @@ mod dxgi {
         }
     }
 
+    fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+        unsafe {
+            let mut device = None;
+            let mut ctx = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+            .context("cannot create a Direct3D 11 device")?;
+            Ok((
+                device.context("no D3D11 device")?,
+                ctx.context("no D3D11 context")?,
+            ))
+        }
+    }
+
     impl DxgiCapturer {
         pub fn new() -> Result<Self> {
-            unsafe {
-                let mut device = None;
-                let mut ctx = None;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut ctx),
-                )
-                .context("cannot create a Direct3D 11 device")?;
-                let device = device.context("no D3D11 device")?;
-                let ctx = ctx.context("no D3D11 context")?;
+            // Under the Windows service we may start on the logon screen.
+            crate::host::desktop::follow_input();
+            let (device, ctx) = create_device()?;
+            let dup = duplicate(&device)?;
+            Ok(DxgiCapturer {
+                device,
+                ctx,
+                dup: Some(dup),
+                staging: None,
+                have_frame: false,
+                last_desktop_check: Instant::now(),
+            })
+        }
+
+        /// Starts over on the desktop that has the input now (logon screen,
+        /// lock screen, UAC prompt, user desktop). Errors are temporary
+        /// while Windows switches: keep the last image and retry.
+        fn reopen(&mut self) {
+            self.dup = None;
+            self.staging = None;
+            crate::host::desktop::follow_input();
+            let r = create_device().and_then(|(device, ctx)| {
                 let dup = duplicate(&device)?;
-                Ok(DxgiCapturer {
-                    device,
-                    ctx,
-                    dup,
-                    staging: None,
-                    have_frame: false,
-                })
+                Ok((device, ctx, dup))
+            });
+            match r {
+                Ok((device, ctx, dup)) => {
+                    self.device = device;
+                    self.ctx = ctx;
+                    self.dup = Some(dup);
+                }
+                Err(e) => {
+                    tracing::debug!("screen not available yet: {e:#}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
     }
 
     impl Capturer for DxgiCapturer {
         fn capture(&mut self, out: &mut Frame) -> Result<bool> {
+            if self.last_desktop_check.elapsed() > Duration::from_millis(500) {
+                self.last_desktop_check = Instant::now();
+                if crate::host::desktop::follow_input() {
+                    self.reopen();
+                }
+            }
+            if self.dup.is_none() {
+                self.reopen();
+            }
+            let Some(dup) = self.dup.clone() else {
+                return Ok(false);
+            };
             unsafe {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut res: Option<IDXGIResource> = None;
                 // Wait a little for a change; after the first frame, "no
                 // change" is a normal answer.
                 let timeout = if self.have_frame { 16 } else { 500 };
-                if let Err(e) = self.dup.AcquireNextFrame(timeout, &mut info, &mut res) {
+                if let Err(e) = dup.AcquireNextFrame(timeout, &mut info, &mut res) {
                     if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                         return Ok(false);
                     }
-                    if e.code() == DXGI_ERROR_ACCESS_LOST {
-                        // Mode change, UAC prompt, lock screen...: start over.
-                        self.dup = duplicate(&self.device)?;
-                        self.staging = None;
-                        return Ok(false);
-                    }
-                    return Err(e.into());
+                    // Mode change, UAC prompt, lock screen, logon...: start
+                    // over, on whichever desktop is shown now.
+                    tracing::debug!("desktop duplication lost: {e}");
+                    self.reopen();
+                    return Ok(false);
                 }
                 let result = (|| -> Result<bool> {
                     // Only the mouse moved: the image itself is unchanged.
@@ -343,7 +390,7 @@ mod dxgi {
                     self.have_frame = true;
                     Ok(true)
                 })();
-                let _ = self.dup.ReleaseFrame();
+                let _ = dup.ReleaseFrame();
                 result
             }
         }
