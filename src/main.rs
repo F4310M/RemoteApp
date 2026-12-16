@@ -8,6 +8,7 @@ mod gui;
 mod host;
 mod keymap;
 mod proto;
+mod service;
 mod tls;
 mod wake;
 
@@ -147,16 +148,58 @@ enum Cmd {
     Devices,
     /// Remove a paired device, by name or fingerprint (first 8+ characters).
     Revoke { device: String },
+    /// Windows: share this PC from a background service, so it can be
+    /// reached before anyone logs in (logon and lock screen included).
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install and start the service (needs administrator rights).
+    Install,
+    /// Stop and remove the service (needs administrator rights).
+    Uninstall,
+    /// Show whether the service is installed and running.
+    Status,
+    /// Entry point used by Windows.
+    #[command(hide = true)]
+    Run,
+    /// Host started by the service in the session on screen.
+    #[command(hide = true)]
+    Host,
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "magicremote=info,warn".into()),
-        )
-        .with_target(false)
-        .init();
+    let cli = Cli::parse();
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "magicremote=info,warn".into())
+    };
+    // The service and its helper have no console: log to a file.
+    let log_name = match &cli.cmd {
+        Some(Cmd::Service {
+            action: ServiceCmd::Run,
+        }) => Some("service.log"),
+        Some(Cmd::Service {
+            action: ServiceCmd::Host,
+        }) => Some("host.log"),
+        _ => None,
+    };
+    match log_name.and_then(service::log_file) {
+        Some(file) => tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        None => tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_target(false)
+            .init(),
+    }
     #[cfg(windows)]
     unsafe {
         // Real pixels, not DPI-scaled ones, so capture and mouse agree.
@@ -164,7 +207,7 @@ fn main() -> anyhow::Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let Some(cmd) = Cli::parse().cmd else {
+    let Some(cmd) = cli.cmd else {
         return gui::run();
     };
     match cmd {
@@ -354,6 +397,13 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Service { action } => match action {
+            ServiceCmd::Install => service::logged(service::install()),
+            ServiceCmd::Uninstall => service::logged(service::uninstall()),
+            ServiceCmd::Status => service::status(),
+            ServiceCmd::Run => service::run(),
+            ServiceCmd::Host => service::run_host(),
+        },
         Cmd::Fingerprint => {
             let id = tls::load_or_create_identity(&tls::config_dir()?)?;
             println!("{}", tls::display_fingerprint(&id.fingerprint));

@@ -22,7 +22,30 @@ use sha2::{Digest, Sha256};
 
 use crate::proto::ALPN;
 
+static CONFIG_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes [`config_dir`] return `dir` for the rest of this process (the
+/// Windows service host keeps its settings outside any user profile).
+pub fn use_config_dir(dir: PathBuf) {
+    let _ = CONFIG_DIR_OVERRIDE.set(dir);
+}
+
+/// Where keys, passwords, paired devices and settings live. While the
+/// Windows service is installed, the person who installed it shares its
+/// folder, so the app, the command line and the service agree.
 pub fn config_dir() -> Result<PathBuf> {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.get() {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        return Ok(dir.clone());
+    }
+    if let Some(dir) = crate::service::shared_dir_if_usable() {
+        return Ok(dir);
+    }
+    user_config_dir()
+}
+
+/// This user's own settings folder.
+pub fn user_config_dir() -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("", "", "MagicRemote")
         .context("cannot find a config directory")?;
     let dir = dirs.config_dir().to_path_buf();

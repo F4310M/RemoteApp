@@ -23,7 +23,14 @@ pub fn run(rx: Receiver<InputEvent>, screen: Arc<AtomicU64>) -> Result<()> {
     let mut held_keys: HashSet<u16> = HashSet::new();
     let mut held_buttons: HashSet<Button> = HashSet::new();
 
+    // Under the Windows service: type into whichever desktop is shown
+    // (logon screen, lock screen, UAC prompt or the user's desktop).
+    let mut last_desktop_check = std::time::Instant::now() - std::time::Duration::from_secs(1);
     for ev in rx {
+        if last_desktop_check.elapsed() > std::time::Duration::from_millis(250) {
+            last_desktop_check = std::time::Instant::now();
+            super::desktop::follow_input();
+        }
         let r = match ev {
             InputEvent::MouseMove { x, y } => {
                 let size = screen.load(Ordering::Relaxed);

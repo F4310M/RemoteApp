@@ -121,6 +121,25 @@ Note:
 - Il video passa due volte da Internet (andata al server e ritorno): la qualità dipende dalla banda del server. Se il collegamento diretto funziona, Magic Remote usa sempre quello.
 - Un PC in standby non è collegato al ponte: il risveglio da Internet continua a richiedere la porta aperta (vedi sotto).
 
+## Avvio prima dell'accesso (servizio Windows)
+
+Su Windows Magic Remote può girare come **servizio di sistema**: parte all'accensione del PC, prima che qualcuno entri, e fa vedere e usare anche la **schermata di accesso** (password o PIN di Windows), la **schermata di blocco** e le **richieste di amministratore (UAC)**.
+
+- Dalla finestra: scheda *Condividi questo PC* → **Avvia con Windows** (Windows chiede la conferma da amministratore). Lo stesso pulsante lo toglie.
+- Da riga di comando, in un terminale da amministratore: `magicremote service install`, `magicremote service uninstall`, `magicremote service status`.
+
+Cosa fa l'installazione:
+- copia il programma in `C:\Program Files\Magic Remote\` e registra il servizio *Magic Remote* (avvio automatico, riavvio se si ferma);
+- sposta chiave, password, PC abbinati e ponte cloud in `C:\ProgramData\MagicRemote\`, leggibile solo da sistema, amministratori e da chi ha installato: così app, riga di comando e servizio usano la **stessa identità** e i PC già abbinati continuano a entrare senza password. Disinstallando, i file tornano nella cartella dell'utente;
+- apre la porta UDP nel Firewall di Windows per il programma installato.
+
+Come funziona: il servizio gira come *LocalSystem* nella sessione 0, che non ha schermo, e avvia un aiutante (`magicremote service host`) nella sessione mostrata sul monitor. L'aiutante segue il desktop che riceve l'input (accesso, blocco, UAC o desktop dell'utente) sia per la cattura sia per mouse e tastiera. Se l'utente esce o cambia, il servizio riavvia l'aiutante nella nuova sessione. Registri in `C:\ProgramData\MagicRemote\service.log` e `host.log`.
+
+Da sapere:
+- Mentre il servizio è attivo la condivisione dalla finestra non serve (la porta è sua): la scheda *Condividi* mostra indirizzo e impronta.
+- Prima dell'accesso nessuno vede la password casuale né può premere "Consenti": servono una **password fissa** o un **PC abbinato**. Con "conferma sul PC" attiva, prima dell'accesso entrano solo i PC abbinati.
+- **Ctrl+Alt+Canc** non si può ancora inviare: serve solo se Windows è impostato per chiederlo all'accesso (di solito non lo è).
+
 ## Sicurezza
 
 - Trasporto **QUIC con TLS 1.3**: tutto è cifrato.
@@ -162,12 +181,12 @@ Su Linux il visualizzatore usa `libxkbcommon-x11` (già presente in tutti i desk
 
 I tasti viaggiano come **posizione fisica** (codici evdev), così il layout di tastiera dell'host decide il carattere: con layout italiano su entrambi i PC `ò`, `à`, `€` funzionano.
 
-Codice in `src/`: `proto.rs` (protocollo), `tls.rs` (identità e cifratura), `auth.rs` (password, hash e blocco tentativi), `bridge.rs` (ponte cloud: server, registrazione dell'host, tunnel del client), `keymap.rs`, `host/` (cattura, codifica, input), `client/` (connessione, decodifica, finestra).
+Codice in `src/`: `proto.rs` (protocollo), `tls.rs` (identità e cifratura), `auth.rs` (password, hash e blocco tentativi), `service.rs` (servizio Windows), `bridge.rs` (ponte cloud: server, registrazione dell'host, tunnel del client), `keymap.rs`, `host/` (cattura, codifica, input), `client/` (connessione, decodifica, finestra).
 
 ## Limiti noti di questa versione
 
 - **Wayland** non supportato come host: su Linux serve una sessione Xorg.
-- Windows: si vede solo il **monitor principale**; schermata UAC e schermata di blocco non si vedono (servirà un servizio di sistema).
+- Windows: si vede solo il **monitor principale**. Schermata di accesso, di blocco e UAC si vedono solo con il servizio Windows; Ctrl+Alt+Canc non si invia ancora.
 - Linux: tutto il desktop X11 (tutti i monitor insieme).
 - Codifica solo software: con schermi 4K e scene molto animate la CPU lavora parecchio.
 - Niente audio, appunti condivisi o trasferimento file.
@@ -175,7 +194,7 @@ Codice in `src/`: `proto.rs` (protocollo), `tls.rs` (identità e cifratura), `au
 
 ## Prossimi passi
 
-1. Servizio di sistema (Windows e Linux): accesso alla schermata di login/PIN, avvio prima del login.
+1. Servizio di sistema anche su Linux (systemd + schermata di login di GDM/LightDM); Ctrl+Alt+Canc su Windows.
 2. Risveglio, livelli 2 e 3: "compagno di risveglio" (un altro dispositivo di casa con Magic Remote) e presa smart.
 3. Collegamento via Internet senza ponte: STUN/ICE e hole punching (il ponte resta come riserva).
 4. Codifica hardware (NVENC, QuickSync, VAAPI).

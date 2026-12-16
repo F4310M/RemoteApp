@@ -19,6 +19,7 @@ use crate::client::{self, hosts::HostRecord};
 use crate::devices::{self, Device};
 use crate::host::{self, HostStatus};
 use crate::proto::DEFAULT_PORT;
+use crate::service;
 use crate::tls;
 use crate::wake::setup;
 
@@ -84,6 +85,10 @@ struct Shared {
     need_password: Option<String>,
     wake_report: Option<Result<setup::Report, String>>,
     wake_checking: bool,
+    /// Installing or removing the Windows service.
+    svc_busy: bool,
+    /// The service was installed or removed: the settings folder moved.
+    svc_changed: bool,
 }
 
 struct HostRunner {
@@ -122,6 +127,9 @@ struct App {
     locked: bool,
     last_activity: Instant,
     sec: security::Form,
+    // Windows service.
+    svc_state: service::State,
+    svc_checked: Instant,
 }
 
 impl App {
@@ -144,6 +152,8 @@ impl App {
             need_password: None,
             wake_report: None,
             wake_checking: false,
+            svc_busy: false,
+            svc_changed: false,
         }));
         start_probing(&bg, shared.clone(), cc.egui_ctx.clone());
         let security = auth::load(&dir);
@@ -174,6 +184,8 @@ impl App {
             locked: false,
             last_activity: Instant::now(),
             sec: Default::default(),
+            svc_state: service::state(),
+            svc_checked: Instant::now(),
         };
         app.hosts.sort_by_key(|h| h.name.to_lowercase());
         app.sec.focus_unlock = true;
@@ -817,107 +829,120 @@ impl App {
         let l = self.lang;
         theme::page_title(ui, t(l, K::TabShare), Some(t(l, K::ShareHelp)));
 
-        match &self.host {
-            None => {
-                ui.checkbox(&mut self.paired_only, t(l, K::PairedOnlyCheckbox));
-                if ui.add(theme::primary(t(l, K::StartSharing))).clicked() {
-                    self.start_host();
+        self.refresh_service();
+        if self.svc_state != service::State::Unsupported {
+            self.service_card(ui);
+            ui.add_space(10.0);
+        }
+        if self.svc_state == service::State::Running {
+            self.service_sharing(ui);
+        } else {
+            match &self.host {
+                None => {
+                    ui.checkbox(&mut self.paired_only, t(l, K::PairedOnlyCheckbox));
+                    if ui.add(theme::primary(t(l, K::StartSharing))).clicked() {
+                        self.start_host();
+                    }
                 }
-            }
-            Some(runner) => {
-                let st = runner.status.lock().unwrap().clone();
-                if let Some(err) = &st.error {
-                    ui.label(RichText::new(tf(l, K::Error, &[("e", err)])).color(BAD));
-                } else if !st.ready {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(t(l, K::Starting));
-                    });
-                } else {
-                    theme::card(ui, |ui| {
-                        egui::Grid::new("share")
-                            .num_columns(2)
-                            .spacing([16.0, 10.0])
-                            .show(ui, |ui| {
-                                ui.label(t(l, K::Address));
-                                let addr = st
-                                    .lan_ip
-                                    .map(|i| i.to_string())
-                                    .unwrap_or_else(|| "?".into());
-                                copyable(ui, &addr, 20.0, l);
-                                ui.end_row();
-                                ui.label(t(l, K::Fingerprint));
-                                copyable(ui, &st.fingerprint, 16.0, l);
-                                ui.end_row();
-                                ui.label(t(l, K::Password));
-                                match &st.password {
-                                    Some(_) if self.security.access_hash.is_some() => {
-                                        ui.label(t(l, K::PasswordFixed));
+                Some(runner) => {
+                    let st = runner.status.lock().unwrap().clone();
+                    if let Some(err) = &st.error {
+                        ui.label(RichText::new(tf(l, K::Error, &[("e", err)])).color(BAD));
+                    } else if !st.ready {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(t(l, K::Starting));
+                        });
+                    } else {
+                        theme::card(ui, |ui| {
+                            egui::Grid::new("share")
+                                .num_columns(2)
+                                .spacing([16.0, 10.0])
+                                .show(ui, |ui| {
+                                    ui.label(t(l, K::Address));
+                                    let addr = st
+                                        .lan_ip
+                                        .map(|i| i.to_string())
+                                        .unwrap_or_else(|| "?".into());
+                                    copyable(ui, &addr, 20.0, l);
+                                    ui.end_row();
+                                    ui.label(t(l, K::Fingerprint));
+                                    copyable(ui, &st.fingerprint, 16.0, l);
+                                    ui.end_row();
+                                    ui.label(t(l, K::Password));
+                                    match &st.password {
+                                        Some(_) if self.security.access_hash.is_some() => {
+                                            ui.label(t(l, K::PasswordFixed));
+                                        }
+                                        Some(p) => copyable(ui, p, 20.0, l),
+                                        None => {
+                                            ui.label(t(l, K::PasswordDisabled));
+                                        }
                                     }
-                                    Some(p) => copyable(ui, p, 20.0, l),
-                                    None => {
-                                        ui.label(t(l, K::PasswordDisabled));
-                                    }
-                                }
-                                ui.end_row();
-                                ui.label(t(l, K::FromInternet));
-                                ui.label(
-                                    RichText::new(router_text(l, st.router.as_ref(), &st.internet))
-                                        .color(if st.internet_ok { OK } else { MUTED }),
-                                );
-                                ui.end_row();
-                                ui.label(t(l, K::BridgeTitle));
-                                let (text, color) = match &st.bridge {
-                                    None => (t(l, K::BridgeOffRow).to_string(), MUTED),
-                                    Some((a, bridge::State::Online)) => {
-                                        (tf(l, K::BridgeOnline, &[("addr", a)]), OK)
-                                    }
-                                    Some((a, bridge::State::Connecting)) => {
-                                        (tf(l, K::BridgeConnecting, &[("addr", a)]), MUTED)
-                                    }
-                                    Some((a, bridge::State::Failed(e))) => (
-                                        tf(
+                                    ui.end_row();
+                                    ui.label(t(l, K::FromInternet));
+                                    ui.label(
+                                        RichText::new(router_text(
                                             l,
-                                            K::BridgeFailed,
-                                            &[("addr", a), ("e", &short_error(e))],
+                                            st.router.as_ref(),
+                                            &st.internet,
+                                        ))
+                                        .color(if st.internet_ok { OK } else { MUTED }),
+                                    );
+                                    ui.end_row();
+                                    ui.label(t(l, K::BridgeTitle));
+                                    let (text, color) = match &st.bridge {
+                                        None => (t(l, K::BridgeOffRow).to_string(), MUTED),
+                                        Some((a, bridge::State::Online)) => {
+                                            (tf(l, K::BridgeOnline, &[("addr", a)]), OK)
+                                        }
+                                        Some((a, bridge::State::Connecting)) => {
+                                            (tf(l, K::BridgeConnecting, &[("addr", a)]), MUTED)
+                                        }
+                                        Some((a, bridge::State::Failed(e))) => (
+                                            tf(
+                                                l,
+                                                K::BridgeFailed,
+                                                &[("addr", a), ("e", &short_error(e))],
+                                            ),
+                                            BAD,
                                         ),
-                                        BAD,
-                                    ),
-                                };
-                                ui.label(RichText::new(text).color(color));
-                                ui.end_row();
-                                ui.label(t(l, K::Now));
-                                match &st.viewer {
-                                    Some(v) => ui.label(
-                                        RichText::new(tf(l, K::ViewerConnected, &[("v", v)]))
-                                            .color(OK),
-                                    ),
-                                    None => ui.label(
-                                        RichText::new(t(l, K::WaitingConnections)).color(MUTED),
-                                    ),
-                                };
-                                ui.end_row();
-                            });
-                    });
-                }
-                ui.add_space(6.0);
-                if ui.add(theme::danger(t(l, K::StopSharing))).clicked()
-                    && let Some(r) = self.host.take()
-                {
-                    r.rt.shutdown_background();
-                }
-                if !st.events.is_empty() {
-                    ui.add_space(10.0);
-                    theme::card(ui, |ui| {
-                        ui.label(
-                            RichText::new(t(l, K::Activity))
-                                .strong()
-                                .color(tw::SLATE_900),
-                        );
-                        for e in st.events.iter().rev().take(6) {
-                            ui.label(RichText::new(e).color(MUTED));
-                        }
-                    });
+                                    };
+                                    ui.label(RichText::new(text).color(color));
+                                    ui.end_row();
+                                    ui.label(t(l, K::Now));
+                                    match &st.viewer {
+                                        Some(v) => ui.label(
+                                            RichText::new(tf(l, K::ViewerConnected, &[("v", v)]))
+                                                .color(OK),
+                                        ),
+                                        None => ui.label(
+                                            RichText::new(t(l, K::WaitingConnections)).color(MUTED),
+                                        ),
+                                    };
+                                    ui.end_row();
+                                });
+                        });
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(theme::danger(t(l, K::StopSharing))).clicked()
+                        && let Some(r) = self.host.take()
+                    {
+                        r.rt.shutdown_background();
+                    }
+                    if !st.events.is_empty() {
+                        ui.add_space(10.0);
+                        theme::card(ui, |ui| {
+                            ui.label(
+                                RichText::new(t(l, K::Activity))
+                                    .strong()
+                                    .color(tw::SLATE_900),
+                            );
+                            for e in st.events.iter().rev().take(6) {
+                                ui.label(RichText::new(e).color(MUTED));
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -1037,6 +1062,153 @@ impl App {
                     Err(e) => self.toast(tf(l, K::Error, &[("e", &e.to_string())]), true),
                 }
             }
+        });
+    }
+
+    /// Asks Windows about the service now and then (cheap), and picks up
+    /// the settings folder again after an install or removal.
+    fn refresh_service(&mut self) {
+        let changed = std::mem::take(&mut self.shared.lock().unwrap().svc_changed);
+        if changed || self.svc_checked.elapsed() > Duration::from_secs(3) {
+            self.svc_state = service::state();
+            self.svc_checked = Instant::now();
+        }
+        if changed {
+            self.reopen_dir();
+        }
+    }
+
+    /// The settings folder is the service's while it is installed, the
+    /// person's own otherwise: read everything from the current one.
+    fn reopen_dir(&mut self) {
+        let Ok(dir) = tls::config_dir() else {
+            return;
+        };
+        self.own_fingerprint = tls::load_or_create_identity(&dir)
+            .map(|id| tls::display_fingerprint(&id.fingerprint))
+            .unwrap_or_default();
+        self.security = auth::load(&dir);
+        self.bridge_saved = bridge::load(&dir);
+        self.bridge = self.bridge_saved.clone();
+        self.dir = dir;
+        self.reload();
+    }
+
+    fn service_card(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        let busy = self.shared.lock().unwrap().svc_busy;
+        theme::card(ui, |ui| {
+            ui.label(
+                RichText::new(t(l, K::SvcTitle))
+                    .strong()
+                    .size(16.0)
+                    .color(tw::SLATE_900),
+            );
+            match self.svc_state {
+                service::State::Running => {
+                    ui.label(RichText::new(t(l, K::SvcOn)).color(OK));
+                }
+                service::State::Stopped => {
+                    ui.label(RichText::new(t(l, K::SvcStopped)).color(BAD));
+                    ui.label(RichText::new(t(l, K::SvcHelp)).color(MUTED));
+                }
+                _ => {
+                    ui.label(RichText::new(t(l, K::SvcHelp)).color(MUTED));
+                }
+            }
+            ui.add_space(4.0);
+            if busy {
+                ui.spinner();
+            } else if self.svc_state == service::State::Running {
+                if ui.button(t(l, K::SvcRemove)).clicked() {
+                    self.service_action(false);
+                }
+            } else if ui.add(theme::primary(t(l, K::SvcInstall))).clicked() {
+                self.service_action(true);
+            }
+        });
+    }
+
+    /// What the app shows while the service shares this PC.
+    fn service_sharing(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        theme::card(ui, |ui| {
+            egui::Grid::new("svc-share")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(t(l, K::Address));
+                    let addr = host::lan_ip()
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| "?".into());
+                    copyable(ui, &addr, 20.0, l);
+                    ui.end_row();
+                    ui.label(t(l, K::Fingerprint));
+                    let fp = self.own_fingerprint.clone();
+                    copyable(ui, &fp, 16.0, l);
+                    ui.end_row();
+                    if self.security.access_hash.is_some() {
+                        ui.label(t(l, K::Password));
+                        ui.label(t(l, K::PasswordFixed));
+                        ui.end_row();
+                    }
+                });
+            if self.security.access_hash.is_none() && self.devices.is_empty() {
+                ui.label(RichText::new(t(l, K::SvcNoLogin)).color(BAD));
+            }
+            if self.security.approve_new {
+                ui.label(RichText::new(t(l, K::SvcApproveNote)).color(MUTED));
+            }
+        });
+    }
+
+    /// Installs (or removes) the service with administrator rights: Windows
+    /// asks the person to confirm.
+    fn service_action(&mut self, install: bool) {
+        if install && let Some(r) = self.host.take() {
+            // The service takes over the port.
+            r.rt.shutdown_background();
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("magicremote"));
+        let shared = self.shared.clone();
+        let l = self.lang;
+        shared.lock().unwrap().svc_busy = true;
+        std::thread::spawn(move || {
+            let verb = if install { "install" } else { "uninstall" };
+            #[cfg(windows)]
+            let status = {
+                use std::os::windows::process::CommandExt;
+                let ps = format!(
+                    "$p = Start-Process -FilePath '{}' -ArgumentList 'service','{verb}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
+                    exe.display().to_string().replace('\'', "''")
+                );
+                Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &ps])
+                    .creation_flags(0x0800_0000)
+                    .status()
+            };
+            #[cfg(not(windows))]
+            let status = Command::new(&exe).args(["service", verb]).status();
+            let ok = matches!(status, Ok(s) if s.success());
+            let text = match (ok, install) {
+                (true, true) => t(l, K::SvcInstalled).to_string(),
+                (true, false) => t(l, K::SvcRemoved).to_string(),
+                (false, _) => tf(
+                    l,
+                    K::SvcFailed,
+                    &[(
+                        "log",
+                        &service::shared_dir()
+                            .join("service.log")
+                            .display()
+                            .to_string(),
+                    )],
+                ),
+            };
+            let mut sh = shared.lock().unwrap();
+            sh.toasts.push((Instant::now(), text, !ok));
+            sh.svc_busy = false;
+            sh.svc_changed = true;
         });
     }
 
